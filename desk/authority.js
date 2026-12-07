@@ -129,7 +129,7 @@ export class Authority {
     if (now < grant.starts || now >= grant.ends) {
       return 'GRANT_WINDOW';
     }
-    if (consume && grant.used >= grant.allowance) {
+    if (consume && grant.used + grant.reserved >= grant.allowance) {
       return 'GRANT_LIMIT';
     }
     return null;
@@ -139,6 +139,20 @@ export class Authority {
     const result = this.db.run('UPDATE grants SET used=used+1 WHERE id=? AND direction=? AND used<allowance',
       grant.id, grant.direction);
     ensure(result.changes === 1, 'GRANT_LIMIT', '披露次数已耗尽');
+  }
+
+  reserve(grant) {
+    const result = this.db.run(
+      'UPDATE grants SET reserved=reserved+1 WHERE id=? AND direction=? AND used+reserved<allowance',
+      grant.id, grant.direction);
+    ensure(result.changes === 1, 'GRANT_LIMIT', '可披露额度已被既有承诺占用');
+  }
+
+  release(grant) {
+    const result = this.db.run(
+      'UPDATE grants SET reserved=reserved-1 WHERE id=? AND direction=? AND reserved>0',
+      grant.id, grant.direction);
+    ensure(result.changes === 1, 'GRANT_LIMIT', '没有可释放的预留披露额度');
   }
 
   listGrants(peer) {

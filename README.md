@@ -33,6 +33,25 @@
 
 发送方停发只约束本地继续取件，已在外传输中的包仍可能依接收端自身许可办理，因此随后可登记核验成功的业务回执，同时保留本地停发原因。接收方已正式收取的报告继续保留原回执和版本历史。两端的额度各自独立，接收侧仅在正式采用新的版本时扣减。
 
+## 接诊方主动提取与版本承诺
+
+除实验室主动寄送外，接诊方可以凭自身已登记的接收许可主动发起提取。整个流程只传递签名文件和既有格式的密封件，交换台仍不发起网络请求：
+
+1. 接诊方 `pull-request` 以本机构私钥签名一份 `referral-pull/1` 请求，含本地接收许可、转诊、病例、用途、报告标识、可选固定版本（缺省为当前最新版）和承诺有效期。请求先在本地登记为 PENDING。
+2. 实验室 `pull-respond` 核验请求签名、机构与发送许可范围。可兑现时为指定（或当前）版本生成密封件，**预留一次发送披露额度**，并回签一份 `referral-commitment/1` 承诺，固定报告版本、内容摘要、密封件摘要与有效期；不可兑现时回签 DENIED 并给出可查理由（如 GRANT_LIMIT、UNKNOWN_REPORT、GRANT_WITHDRAWN、COMMITMENT_EXISTS）。
+3. 接诊方 `pull-answer` 登记承诺。承诺绑定固定版本：实验室之后签发的补充修订不会替换承诺密封件的内容。
+4. 接诊方 `pull-token` 生成签名的 `referral-collect/1` 取件授权，实验室 `pull-fetch` 核验后交回承诺中的同一份密封件，并在首次实际取出时把预留额度转为已用披露。重复取件返回同一密文。
+5. 接诊方 `pull-collected` 留存取件事实，再用既有 `receive` 正式收取，回执经 `ack` 回流。请求状态随之在两侧推进到 DELIVERED；前序缺失等情形仍产生 DEFERRED 并可 `retry`。
+
+同一许可的披露额度由 `used` 与 `reserved` 共同约束：已获得可兑现承诺的请求先占用预留，后来的申请不能用掉该承诺所需额度，超出可兑现范围的申请得到带理由的 DENIED，而不会暂停其他仍可独立履行的请求。同一许可、报告与版本只保留一个处于承诺或已取件状态的承诺。接诊方可重复查询已答复请求并在许可内重复取件，也可用 `pull-abandon` 生成 `referral-release/1` 明确放弃尚未取件的承诺；实验室 `pull-release` 确认后停止预留密封件并释放额度。承诺到期由 `expire` 分别在两侧终结，可解释额度去向；已取件并正式收取的事实不会因重新申请而消失。
+
+| 操作 | 输入和业务结果 |
+|---|---|
+| pull-request、pull-answer | 接诊方发起或登记签名请求与承诺答复。状态为 PENDING、COMMITTED、COLLECTED、DELIVERED，或 DENIED、ABANDONED、EXPIRED、REJECTED 等终局。 |
+| pull-respond、pull-fetch、pull-release | 实验室答复请求、核验取件授权交回密封件、确认放弃。答复为带版本与摘要的签名承诺或带理由的拒绝。 |
+| pull-token、pull-collected、pull-abandon | 接诊方生成取件授权、登记已取件密封件、放弃未取承诺。 |
+| pulls、pull-detail、pull-requests、pull-request-detail | 双方分别查询自己申请或被申请的请求、真正承诺与交付范围，返回签名答复、状态、理由与密封摘要。 |
+
 ## 签名密封、接收与回执
 
 JSON 由 exchange/wire.js 规范化，对象键按 UTF-16 字典序，数组保留顺序，标量按 Node JSON 编码。密封件版本 referral-envelope/1，外部含 header、ciphertext、tag、signature。header 含 from、to、message、issued、expires、ephemeral、nonce。临时 X25519 密钥和收件机构 X25519 公钥建立共享秘密，HKDF-SHA256 派生 AES-256-GCM 密钥，头部作为附加认证数据；发送机构以 Ed25519 签名覆盖协议标识和完整头部、密文、认证标签。协议正文包含 grantId、purpose、report；密文上限 64 KiB。签名不符或未登记者产生错误，未核验的正文不成为业务记录。密封件最长七天，到期不再应用。
@@ -43,11 +62,13 @@ retry 以 peer 和 message 重审待处理密文。必须重新判断本地许�
 
 回执格式 referral-receipt/1，包含 body 与 signature。body 字段为 from、to、message、packetHash、outcome、reason 和 time，签名覆盖协议和正文。outcome 为 APPLIED、ALREADY_CURRENT、DEFERRED 或 REJECTED。ack 接收回执对象并校验签名、身份、送件摘要和是否确有取件记录。暂存回执可被正式回执接替，原终局不可改写；重复回执返回原结果，较旧的暂存回执也不能将终局退回。
 
+主动提取另有三类签名文件，均以 Ed25519 覆盖协议标识与规范正文，并强制 from/to 机构绑定：`referral-pull/1`（接诊方的提取请求）、`referral-collect/1`（接诊方的取件授权）、`referral-release/1`（接诊方放弃承诺），以及实验室回签的 `referral-commitment/1`（版本承诺或带理由的终结）。承诺正文固定 request、grantId、report、version、报告摘要 digest、送件 message、密封摘要 packetHash 与 expires，使承诺版本和实际交付范围可独立回查。
+
 ## 查询与校验
 
 - outgoing 与 incoming 可按 peer 查询，可对送件筛 state 或对收件筛 deferred，limit 默认 100。
 - outgoing-detail 按 message、incoming-detail 按 peer 与 message 返回状态及目前的已签回执。
 - report 按 peer、report 查询已正式收取的当前版本，可指定 version 核查历史。timeline 按 referral 查询签发版本列表，添加 peer 后查看该对端的本地接收历史。
-- referral 以 referral 和 peer 给出该转诊与对端相关的许可、当前报告摘要与发送状态，视图只含必要的办理索引及状态。
-- audit 支持 after 和 limit 分页。verify 核对审计链、SQLite 引用、送件签名、待重审密封件、回执、报告修订链及许可额度。
-- SQLite 使用 WAL、外键与同步提交。写事务获取写锁并验证本地办理时钟不倒退。独立单位的数据库绑定既定公钥卡。对历史数据的验证依赖本地可信存储和受保护的备份，摘要链用于查出损坏和可核查的不一致。
+- referral 以 referral 和 peer 给出该转诊与对端相关的许可、当前报告摘要、发送状态以及主动提取请求，视图只含必要的办理索引及状态。
+- audit 支持 after 和 limit 分页。verify 核对审计链、SQLite 引用、送件签名、待重审密封件、回执、报告修订链、提取请求与承诺签名，以及许可的已用 used、预留 reserved 与额度上限。
+- SQLite 使用 WAL、外键与同步提交。写事务获取写锁并验证本地办理时钟不倒退。独立单位的数据库绑定既定公钥卡，schema 版本化并在打开时迁移。对历史数据的验证依赖本地可信存储和受保护的备份，摘要链用于查出损坏和可核查的不一致。

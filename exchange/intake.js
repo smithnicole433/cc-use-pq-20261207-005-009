@@ -24,11 +24,12 @@ function incomingSummary(row) {
 }
 
 export class Intake {
-  constructor(db, identity, authority, reports) {
+  constructor(db, identity, authority, reports, pullDesk = null) {
     this.db = db;
     this.identity = identity;
     this.authority = authority;
     this.reports = reports;
+    this.pullDesk = pullDesk;
   }
 
   incoming(peer, message) {
@@ -108,6 +109,13 @@ export class Intake {
       ON CONFLICT(peer,message) DO UPDATE SET packet=excluded.packet, outcome=excluded.outcome,
       reason=excluded.reason,last_attempt=excluded.last_attempt,receipt=excluded.receipt`,
     header.from, header.message, digest, retained, result.outcome, result.reason, now, header.expires, json(receipt));
+    if (this.pullDesk) {
+      if (result.outcome === 'APPLIED' || result.outcome === 'ALREADY_CURRENT') {
+        this.pullDesk.linkIncoming(digest, now);
+      } else {
+        this.pullDesk.linkIncomingOutcome(digest, result.outcome, result.reason, now);
+      }
+    }
     return event(header.message, { ...incomingSummary(this.incoming(header.from, header.message)), receipt },
       { digest, ...result });
   }

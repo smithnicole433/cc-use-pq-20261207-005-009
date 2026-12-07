@@ -230,6 +230,114 @@ export function openEnvelope(input, receiver, sender) {
 
 export const outcomes = ['APPLIED', 'ALREADY_CURRENT', 'REJECTED', 'DEFERRED'];
 
+const pullProtocol = 'referral-pull/1';
+const collectProtocol = 'referral-collect/1';
+const releaseProtocol = 'referral-release/1';
+const commitmentProtocol = 'referral-commitment/1';
+
+export const pullCommitmentStates = ['COMMITTED', 'DENIED', 'COLLECTED', 'DELIVERED', 'REJECTED', 'ABANDONED', 'EXPIRED'];
+
+function signedDocument(protocol, body, key) {
+  return { protocol, body, signature: signed(protocol, body, key) };
+}
+
+function openDocument(protocol, document, sender, receiver, validate) {
+  shape(document, ['protocol', 'body', 'signature']);
+  ensure(document.protocol === protocol, 'FORMAT', '无法识别签名文件版本');
+  base64(document.signature, 64);
+  const body = validate(document.body);
+  ensure(body.from === sender.institution && body.to === receiver.institution, 'ROUTE', '签名文件机构绑定不符');
+  authentic(protocol, body, document.signature, sender.signPublic);
+  return body;
+}
+
+function pullBody(input) {
+  shape(input, ['from', 'to', 'request', 'grantId', 'referral', 'subject', 'purpose', 'report', 'version', 'ttlMs', 'time']);
+  id(input.from);
+  id(input.to);
+  id(input.request);
+  id(input.grantId);
+  id(input.referral);
+  id(input.subject);
+  id(input.purpose);
+  id(input.report);
+  ensure(input.version === null || int(input.version, 1) === input.version, 'FORMAT', '请求版本需为空或正整数');
+  int(input.ttlMs, 1);
+  int(input.time);
+  return input;
+}
+
+export function createPull(input, identity) {
+  return signedDocument(pullProtocol, pullBody(input), identity.signPrivate);
+}
+
+export function checkPull(document, sender, receiver) {
+  return openDocument(pullProtocol, document, sender, receiver, pullBody);
+}
+
+function collectBody(input) {
+  shape(input, ['from', 'to', 'request', 'time']);
+  id(input.from);
+  id(input.to);
+  id(input.request);
+  int(input.time);
+  return input;
+}
+
+export function createCollect(input, identity) {
+  return signedDocument(collectProtocol, collectBody(input), identity.signPrivate);
+}
+
+export function checkCollect(document, sender, receiver) {
+  return openDocument(collectProtocol, document, sender, receiver, collectBody);
+}
+
+function releaseBody(input) {
+  shape(input, ['from', 'to', 'request', 'reason', 'time']);
+  id(input.from);
+  id(input.to);
+  id(input.request);
+  text(input.reason, 300);
+  int(input.time);
+  return input;
+}
+
+export function createRelease(input, identity) {
+  return signedDocument(releaseProtocol, releaseBody(input), identity.signPrivate);
+}
+
+export function checkRelease(document, sender, receiver) {
+  return openDocument(releaseProtocol, document, sender, receiver, releaseBody);
+}
+
+function commitmentBody(input) {
+  shape(input, ['from', 'to', 'request', 'grantId', 'report', 'version', 'digest', 'message', 'packetHash',
+    'expires', 'state', 'reason', 'note', 'time']);
+  id(input.from);
+  id(input.to);
+  id(input.request);
+  id(input.grantId);
+  id(input.report);
+  ensure(input.version === null || int(input.version, 1) === input.version, 'FORMAT', '承诺版本需为空或正整数');
+  ensure(input.digest === null || hex(input.digest) === input.digest, 'FORMAT', '报告摘要格式无效');
+  ensure(input.message === null || id(input.message) === input.message, 'FORMAT', '送件标识格式无效');
+  ensure(input.packetHash === null || hex(input.packetHash) === input.packetHash, 'FORMAT', '密封摘要格式无效');
+  ensure(input.expires === null || int(input.expires) === input.expires, 'FORMAT', '承诺期限格式无效');
+  ensure(pullCommitmentStates.includes(input.state), 'FORMAT', '承诺状态无效');
+  id(input.reason);
+  ensure(input.note === null || text(input.note, 300) === input.note, 'FORMAT', '附注文本超出上限');
+  int(input.time);
+  return input;
+}
+
+export function createCommitment(input, identity) {
+  return signedDocument(commitmentProtocol, commitmentBody(input), identity.signPrivate);
+}
+
+export function checkCommitment(document, sender, receiver) {
+  return openDocument(commitmentProtocol, document, sender, receiver, commitmentBody);
+}
+
 function receiptBody(input) {
   shape(input, ['from', 'to', 'message', 'packetHash', 'outcome', 'reason', 'time']);
   id(input.from);

@@ -70,10 +70,43 @@ function exchange(directory) {
 
     const stopped = lab.withdraw({ id: access.id, direction: 'out', reason: '示例办理完成' });
     assert.equal(stopped.stopped, 0);
+
+    // 接诊方主动发起提取：独立许可下得到固定版本承诺，取件并正式收取
+    const pullAccess = {
+      id: 'test-pull',
+      referral: 'demo-referral',
+      subject: 'person-token',
+      purpose: 'consultation',
+      starts: environment.now - 1000,
+      ends: environment.now + 60_000,
+      allowance: 1,
+    };
+    lab.grant({ ...pullAccess, peer: hospital.card().institution, direction: 'out' });
+    hospital.grant({ ...pullAccess, peer: lab.card().institution, direction: 'in' });
+    const pull = hospital.pullRequest({
+      peer: lab.card().institution, grantId: pullAccess.id, referral: 'demo-referral',
+      subject: 'person-token', purpose: 'consultation', report: issued.report, version: 1, ttlMs: 30_000,
+    });
+    const commitment = lab.pullRespond(pull.pull);
+    assert.equal(commitment.state, 'COMMITTED');
+    assert.equal(commitment.requestedVersion, 1);
+    hospital.pullAnswer(commitment.answer);
+    const collectToken = hospital.pullCollectToken({ request: pull.request });
+    const collected = lab.pullFetch(collectToken.collect);
+    hospital.pullCollected({ collect: collectToken.collect, packet: collected.packet });
+    const pullReceipt = hospital.receive(collected.packet);
+    assert.equal(pullReceipt.outcome, 'ALREADY_CURRENT');
+    lab.acknowledge(pullReceipt.receipt);
+    assert.equal(hospital.pullDetail({ request: pull.request }).state, 'DELIVERED');
+    assert.equal(lab.pullRequestDetail({ request: pull.request }).state, 'DELIVERED');
+
     return {
       firstReceivingDecision: pending.reason,
       repairedReportVersion: report.version,
       deliveredVersions: lab.outgoing({ state: 'DELIVERED' }).map((entry) => entry.version).sort(),
+      pullRequest: pull.request,
+      pullCommitmentVersion: commitment.requestedVersion,
+      pullFinalState: hospital.pullDetail({ request: pull.request }).state,
       receiverAudit: hospital.verify(),
       senderAudit: lab.verify(),
     };

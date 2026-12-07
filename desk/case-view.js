@@ -13,9 +13,12 @@ export function referralView(db, input) {
       SELECT 1 FROM received_reports newer WHERE newer.peer=r.peer AND newer.report=r.report
         AND newer.version>r.version)
     ORDER BY r.report`, referral, peer);
-  const outgoing = db.all(`SELECT o.message,o.report,o.version,o.state,o.stop_reason AS stopReason,
-      o.receipt_at AS receiptAt
+  const outgoing = db.all(`SELECT o.message,o.report,o.version,o.kind,o.pull_request AS pullRequest,o.state,
+      o.stop_reason AS stopReason,o.receipt_at AS receiptAt
     FROM outgoing o JOIN reports r ON r.report=o.report AND r.version=o.version
     WHERE r.referral=? AND o.peer=? ORDER BY o.report,o.version,o.message`, referral, peer);
-  return { referral, peer, permits, current, outgoing };
+  const pulls = db.all(`SELECT request,grant_id AS grantId,report,version AS requestedVersion,state,reason,
+      message,packet_hash AS packetHash,expires,updated
+    FROM pull_requests WHERE referral=? AND peer=? ORDER BY created,request`, referral, peer);
+  return { referral, peer, permits, current, outgoing, pulls };
 }

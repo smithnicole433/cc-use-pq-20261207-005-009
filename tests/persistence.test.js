@@ -105,6 +105,33 @@ function cli(args, input) {
   return spawnSync(process.execPath, ['--no-warnings', 'bin/desk.js', ...args], { encoding: 'utf8', input });
 }
 
+test('旧版账本在打开时迁移到含预留额度与提取请求的结构并保留数据', (t) => {
+  const env = pair(t);
+  authorized(env);
+  issue(env.lab);
+  env.lab.prepare({ grantId: 'permission', report: 'report-a', version: 1, ttlMs: 30_000 });
+  const path = join(env.directory, 'lab.sqlite');
+  env.close(env.lab);
+  const raw = new DatabaseSync(path);
+  raw.exec("UPDATE settings SET value='1' WHERE name='version'");
+  raw.exec('ALTER TABLE outgoing RENAME TO outgoing_legacy');
+  raw.exec(`CREATE TABLE outgoing (
+    message TEXT PRIMARY KEY, peer TEXT NOT NULL, grant_id TEXT NOT NULL, report TEXT NOT NULL,
+    version INTEGER NOT NULL, packet TEXT NOT NULL, packet_hash TEXT NOT NULL, created INTEGER NOT NULL,
+    expires INTEGER NOT NULL, state TEXT NOT NULL, offer_count INTEGER NOT NULL DEFAULT 0,
+    offered_at INTEGER, receipt TEXT, receipt_at INTEGER, stop_reason TEXT,
+    UNIQUE(grant_id, report, version)) STRICT`);
+  raw.exec(`INSERT INTO outgoing SELECT message,peer,grant_id,report,version,packet,packet_hash,created,
+    expires,state,offer_count,offered_at,receipt,receipt_at,stop_reason FROM outgoing_legacy`);
+  raw.exec('DROP TABLE outgoing_legacy');
+  raw.close();
+  const migrated = env.open('lab');
+  assert.equal(migrated.verify().send.outgoing, 1);
+  assert.equal(migrated.grants()[0].reserved, 0);
+  assert.equal(migrated.outgoing()[0].kind, 'PUSH');
+  assert.doesNotThrow(() => migrated.verify());
+});
+
 test('命令行生成受限身份文件、读取本地请求并拒绝权限扩大', (t) => {
   const env = pair(t);
   const identity = join(env.directory, 'new-hospital.json');

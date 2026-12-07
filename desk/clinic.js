@@ -1,6 +1,7 @@
 import { Authority } from './authority.js';
 import { Database, event } from './database.js';
 import { Reports } from './reports.js';
+import { Pulls } from './pulls.js';
 import { Dispatch } from '../exchange/dispatch.js';
 import { Intake } from '../exchange/intake.js';
 import { reconcile } from './reconcile.js';
@@ -15,7 +16,8 @@ export class ExchangeDesk {
     this.authority = new Authority(this.db, identity.institution);
     this.reports = new Reports(this.db, identity.institution);
     this.dispatch = new Dispatch(this.db, this.identity, this.authority, this.reports);
-    this.intake = new Intake(this.db, this.identity, this.authority, this.reports);
+    this.pullDesk = new Pulls(this.db, this.identity, this.authority, this.reports, this.dispatch);
+    this.intake = new Intake(this.db, this.identity, this.authority, this.reports, this.pullDesk);
   }
 
   close() {
@@ -86,15 +88,81 @@ export class ExchangeDesk {
       }
       const stopped = this.dispatch.expire(peer, now, limit);
       const receipts = this.intake.expire(peer, now, limit);
-      return event(peer ?? this.identity.institution, { stopped, receipts }, {
-        stopped,
-        closed: receipts.map(({ message, packetHash }) => ({ message, packetHash })),
-      });
+      const closed = this.pullDesk.expire('responder', peer, now, limit)
+        .concat(this.pullDesk.expire('requester', peer, now, limit));
+      return event(peer ?? this.identity.institution,
+        { stopped, receipts, pulls: closed },
+        {
+          stopped,
+          closed: receipts.map(({ message, packetHash }) => ({ message, packetHash })),
+          pulls: closed,
+        });
     });
   }
 
   acknowledge(receipt) {
-    return this.change('receipt-record', (now) => this.dispatch.acceptReceipt(receipt, now));
+    return this.change('receipt-record', (now) => {
+      const result = this.dispatch.acceptReceipt(receipt, now);
+      const body = receipt.body;
+      const linked = this.pullDesk.applyReceiptLink(body.message, body.outcome, now);
+      if (linked) {
+        return event(result.reference, result.value, { ...result.detail, pull: linked.state });
+      }
+      return result;
+    });
+  }
+
+  pullRequest(input) {
+    return this.change('pull-request', (now) => this.pullDesk.request(input, now));
+  }
+
+  pullAnswer(document) {
+    return this.change('pull-answer', (now) => this.pullDesk.acceptAnswer(document, now));
+  }
+
+  pullCollectToken(input) {
+    return this.change('pull-collect-token', (now) => this.pullDesk.collectToken(input, now));
+  }
+
+  pullCollected(input) {
+    shape(input, ['collect', 'packet']);
+    return this.change('pull-collected', (now) => this.pullDesk.acceptCollect(input.collect, input.packet, now));
+  }
+
+  pullAbandon(input) {
+    return this.change('pull-abandon', (now) => this.pullDesk.abandon(input, now));
+  }
+
+  pullAbandonAccept(document) {
+    return this.change('pull-abandon-accept', (now) => this.pullDesk.acceptReleaseAnswer(document, now));
+  }
+
+  pullRespond(document) {
+    return this.change('pull-respond', (now) => this.pullDesk.answerPull(document, now));
+  }
+
+  pullFetch(token) {
+    return this.change('pull-fetch', (now) => this.pullDesk.fetch(token, now));
+  }
+
+  pullRelease(token) {
+    return this.change('pull-release', (now) => this.pullDesk.releasePull(token, now));
+  }
+
+  pulls(query = {}) {
+    return this.db.read(() => this.pullDesk.list('requester', query));
+  }
+
+  pullDetail(query) {
+    return this.db.read(() => this.pullDesk.details('requester', query));
+  }
+
+  pullRequests(query = {}) {
+    return this.db.read(() => this.pullDesk.list('responder', query));
+  }
+
+  pullRequestDetail(query) {
+    return this.db.read(() => this.pullDesk.details('responder', query));
   }
 
   peers() {

@@ -14,6 +14,8 @@ function metadata(row) {
     grantId: row.grant_id,
     report: row.report,
     version: row.version,
+    kind: row.kind,
+    pullRequest: row.pull_request,
     state: row.state,
     packetHash: row.packet_hash,
     expires: row.expires,
@@ -43,8 +45,8 @@ export class Dispatch {
     int(input.ttlMs, 1, maximumTtl);
     const grant = this.authority.requireGrant(input.grantId, 'out');
     const report = this.reports.source(input.report, input.version);
-    const before = this.db.one('SELECT * FROM outgoing WHERE grant_id=? AND report=? AND version=?',
-      grant.id, report.report, report.version);
+    const before = this.db.one(`SELECT * FROM outgoing WHERE grant_id=? AND report=? AND version=?
+      AND state IN ('READY','OFFERED','DEFERRED')`, grant.id, report.report, report.version);
     if (before) {
       return event(before.message, metadata(before));
     }
@@ -94,14 +96,20 @@ export class Dispatch {
     }
     const stopped = this.unavailable(row, now);
     if (stopped) {
-      this.db.run("UPDATE outgoing SET state='STOPPED',stop_reason=? WHERE message=?", stopped, message);
+      this.stopOutgoing(message, stopped);
       return event(message, metadata(this.row(message)));
     }
     const packet = parse(row.packet);
     ensure(hash(packet) === row.packet_hash, 'INTEGRITY', '待送密封件摘要不一致');
+    const firstOffer = row.offer_count === 0;
     const next = row.state === 'DEFERRED' ? row.state : 'OFFERED';
     this.db.run('UPDATE outgoing SET state=?,offer_count=offer_count+1,offered_at=? WHERE message=?',
       next, now, message);
+    if (firstOffer && row.kind === 'PULL') {
+      const grant = this.authority.requireGrant(row.grant_id, 'out');
+      this.authority.release(grant);
+      this.authority.consume(grant);
+    }
     return event(message, { ...metadata(this.row(message)), packet }, { digest: row.packet_hash, state: next });
   }
 
@@ -109,19 +117,35 @@ export class Dispatch {
     const rows = this.db.all(`SELECT message FROM outgoing WHERE state IN ('READY','OFFERED','DEFERRED')
       AND expires<=? AND (? IS NULL OR peer=?) ORDER BY expires,message LIMIT ?`, now, peer, peer, limit);
     for (const { message } of rows) {
-      this.db.run("UPDATE outgoing SET state='STOPPED',stop_reason='EXPIRED' WHERE message=?", message);
+      this.stopOutgoing(message, 'EXPIRED');
     }
     return rows.map(({ message }) => message);
   }
 
+  stopOutgoing(message, reason) {
+    const row = this.row(message);
+    this.db.run('UPDATE outgoing SET state=\'STOPPED\',stop_reason=? WHERE message=?', reason, message);
+    if (row.kind === 'PULL' && row.state !== 'STOPPED') {
+      this.authority.release(this.authority.requireGrant(row.grant_id, 'out'));
+    }
+  }
+
   stopGrant(grant, reason) {
-    return this.db.run(`UPDATE outgoing SET state='STOPPED',stop_reason=?
-      WHERE grant_id=? AND state IN ('READY','OFFERED','DEFERRED')`, reason, grant).changes;
+    const rows = this.db.all(`SELECT message FROM outgoing WHERE grant_id=?
+      AND state IN ('READY','OFFERED','DEFERRED')`, grant);
+    for (const { message } of rows) {
+      this.stopOutgoing(message, reason);
+    }
+    return rows.length;
   }
 
   stopPeer(peer, reason) {
-    return this.db.run(`UPDATE outgoing SET state='STOPPED',stop_reason=?
-      WHERE peer=? AND state IN ('READY','OFFERED','DEFERRED')`, reason, peer).changes;
+    const rows = this.db.all(`SELECT message FROM outgoing WHERE peer=?
+      AND state IN ('READY','OFFERED','DEFERRED')`, peer);
+    for (const { message } of rows) {
+      this.stopOutgoing(message, reason);
+    }
+    return rows.length;
   }
 
   acceptReceipt(receipt, now) {

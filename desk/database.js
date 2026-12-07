@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS grants (
     ends INTEGER NOT NULL,
     allowance INTEGER NOT NULL,
     used INTEGER NOT NULL DEFAULT 0 CHECK(used >= 0 AND used <= allowance),
+    reserved INTEGER NOT NULL DEFAULT 0 CHECK(reserved >= 0 AND reserved <= allowance),
     withdrawn INTEGER,
     reason TEXT,
     PRIMARY KEY(id, direction)
@@ -47,6 +48,8 @@ CREATE TABLE IF NOT EXISTS outgoing (
     grant_id TEXT NOT NULL,
     report TEXT NOT NULL,
     version INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'PUSH' CHECK(kind IN ('PUSH','PULL')),
+    pull_request TEXT,
     packet TEXT NOT NULL,
     packet_hash TEXT NOT NULL,
     created INTEGER NOT NULL,
@@ -57,10 +60,12 @@ CREATE TABLE IF NOT EXISTS outgoing (
     receipt TEXT,
     receipt_at INTEGER,
     stop_reason TEXT,
-    FOREIGN KEY(report, version) REFERENCES reports(report, version),
-    UNIQUE(grant_id, report, version)
+    FOREIGN KEY(report, version) REFERENCES reports(report, version)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS outgoing_peer ON outgoing(peer, state, created);
+CREATE UNIQUE INDEX IF NOT EXISTS outgoing_active_unique
+    ON outgoing(grant_id, report, version)
+    WHERE state IN ('READY','OFFERED','DEFERRED');
 CREATE TABLE IF NOT EXISTS incoming (
     peer TEXT NOT NULL REFERENCES peers(institution),
     message TEXT NOT NULL,
@@ -93,6 +98,33 @@ CREATE TABLE IF NOT EXISTS received_reports (
         DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 CREATE INDEX IF NOT EXISTS received_referral ON received_reports(referral, peer, report, version);
+CREATE TABLE IF NOT EXISTS pull_requests (
+    role TEXT NOT NULL CHECK(role IN ('requester','responder')),
+    request TEXT NOT NULL,
+    peer TEXT NOT NULL REFERENCES peers(institution),
+    grant_id TEXT NOT NULL,
+    referral TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    report TEXT NOT NULL,
+    version INTEGER,
+    ttl_ms INTEGER,
+    state TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    note TEXT,
+    message TEXT,
+    packet TEXT,
+    packet_hash TEXT,
+    expires INTEGER,
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL,
+    request_doc TEXT NOT NULL,
+    answer_doc TEXT,
+    PRIMARY KEY(role, request)
+) STRICT;
+CREATE INDEX IF NOT EXISTS pull_referral ON pull_requests(role, peer, referral, request);
+CREATE INDEX IF NOT EXISTS pull_message ON pull_requests(role, message);
+CREATE INDEX IF NOT EXISTS pull_expiry ON pull_requests(role, state, expires);
 CREATE TABLE IF NOT EXISTS audit (
     number INTEGER PRIMARY KEY,
     time INTEGER NOT NULL,
@@ -103,6 +135,79 @@ CREATE TABLE IF NOT EXISTS audit (
     entry_hash TEXT NOT NULL
 ) STRICT;
 `;
+
+const currentSchemaVersion = 2;
+
+const MIGRATIONS = {
+  2(sql, run) {
+    const grantColumns = sql.prepare('PRAGMA table_info(grants)').all();
+    if (!grantColumns.some((column) => column.name === 'reserved')) {
+      run('ALTER TABLE grants ADD COLUMN reserved INTEGER NOT NULL DEFAULT 0');
+    }
+    const outgoingColumns = sql.prepare('PRAGMA table_info(outgoing)').all();
+    if (!outgoingColumns.some((column) => column.name === 'kind')) {
+      run('ALTER TABLE outgoing ADD COLUMN kind TEXT NOT NULL DEFAULT \'PUSH\'');
+      run('ALTER TABLE outgoing ADD COLUMN pull_request TEXT');
+      run('CREATE TABLE outgoing_copy AS SELECT * FROM outgoing');
+      run('DROP TABLE outgoing');
+      run(`CREATE TABLE outgoing (
+        message TEXT PRIMARY KEY,
+        peer TEXT NOT NULL REFERENCES peers(institution),
+        grant_id TEXT NOT NULL,
+        report TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'PUSH' CHECK(kind IN ('PUSH','PULL')),
+        pull_request TEXT,
+        packet TEXT NOT NULL,
+        packet_hash TEXT NOT NULL,
+        created INTEGER NOT NULL,
+        expires INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('READY','OFFERED','DEFERRED','DELIVERED','REJECTED','STOPPED')),
+        offer_count INTEGER NOT NULL DEFAULT 0,
+        offered_at INTEGER,
+        receipt TEXT,
+        receipt_at INTEGER,
+        stop_reason TEXT,
+        FOREIGN KEY(report, version) REFERENCES reports(report, version)
+      ) STRICT`);
+      run(`INSERT INTO outgoing(message,peer,grant_id,report,version,kind,pull_request,packet,packet_hash,
+        created,expires,state,offer_count,offered_at,receipt,receipt_at,stop_reason)
+        SELECT message,peer,grant_id,report,version,kind,pull_request,packet,packet_hash,created,expires,state,
+        offer_count,offered_at,receipt,receipt_at,stop_reason FROM outgoing_copy`);
+      run('DROP TABLE outgoing_copy');
+    }
+    run('CREATE INDEX IF NOT EXISTS outgoing_peer ON outgoing(peer, state, created)');
+    run(`CREATE UNIQUE INDEX IF NOT EXISTS outgoing_active_unique
+      ON outgoing(grant_id, report, version) WHERE state IN ('READY','OFFERED','DEFERRED')`);
+    run(`CREATE TABLE IF NOT EXISTS pull_requests (
+      role TEXT NOT NULL CHECK(role IN ('requester','responder')),
+      request TEXT NOT NULL,
+      peer TEXT NOT NULL REFERENCES peers(institution),
+      grant_id TEXT NOT NULL,
+      referral TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      report TEXT NOT NULL,
+      version INTEGER,
+      ttl_ms INTEGER,
+      state TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      note TEXT,
+      message TEXT,
+      packet TEXT,
+      packet_hash TEXT,
+      expires INTEGER,
+      created INTEGER NOT NULL,
+      updated INTEGER NOT NULL,
+      request_doc TEXT NOT NULL,
+      answer_doc TEXT,
+      PRIMARY KEY(role, request)
+    ) STRICT`);
+    run('CREATE INDEX IF NOT EXISTS pull_referral ON pull_requests(role, peer, referral, request)');
+    run('CREATE INDEX IF NOT EXISTS pull_message ON pull_requests(role, message)');
+    run('CREATE INDEX IF NOT EXISTS pull_expiry ON pull_requests(role, state, expires)');
+  },
+};
 
 export function parse(value) {
   return JSON.parse(value);
@@ -117,11 +222,17 @@ export class Database {
       this.sql.exec('BEGIN IMMEDIATE');
       try {
         this.sql.exec(SCHEMA);
-        this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'version', '1');
         this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'institution', institution);
         this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'fingerprint', fingerprint);
-        ensure(this.one('SELECT value FROM settings WHERE name=?', 'version').value === '1',
+        this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'version', '1');
+        const versionRow = this.one('SELECT value FROM settings WHERE name=?', 'version');
+        const version = Number(versionRow.value);
+        ensure(Number.isInteger(version) && version >= 1 && version <= currentSchemaVersion,
           'VERSION', '数据库版本不兼容');
+        for (let next = version + 1; next <= currentSchemaVersion; next += 1) {
+          MIGRATIONS[next](this.sql, (...args) => this.run(...args));
+          this.run('UPDATE settings SET value=? WHERE name=?', String(next), 'version');
+        }
         ensure(this.one('SELECT value FROM settings WHERE name=?', 'institution').value === institution,
           'ROUTE', '数据库已归属另一机构');
         ensure(this.one('SELECT value FROM settings WHERE name=?', 'fingerprint').value === fingerprint,
